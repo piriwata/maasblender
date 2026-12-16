@@ -1921,10 +1921,9 @@ class OneMobilityTestCase(unittest.TestCase):
         )
         self.assertEqual(car.stop, self.stop1)
 
-    def test_reservation_during_depot_return_waits_for_next_opening(self):
-        # A booking made during the closing depot return must allow that
-        # return to finish and hold the next pickup until the next opening.
-        # Check that the actual trip matches the quoted passenger times.
+    def test_reservation_accepted_only_after_depot_return(self):
+        # Reject requests during the depot return. Once the car is back,
+        # accept the same request and wait until opening to dispatch it.
         sim = self.simulation
         car = sim.car_manager.mobilities["trip"]
         run(sim, until=480)
@@ -1941,15 +1940,24 @@ class OneMobilityTestCase(unittest.TestCase):
         )
         self.assertIsNone(car.stop)
 
+        self.assertFalse(sim.reservable("Stop2", "Stop3", dept=1510))
         sim.reserve_user("User2", "DemandB", "Stop2", "Stop3", 1510)
-        reservation, depot_arrival = run(sim, until=1500)
-        (route,) = reservation["details"]["route"]
-        self.assertEqual((route["dept"], route["arrv"]), (1530, 1550))
+        rejected, depot_arrival = run(sim, until=1411)
+        self.assertEqual(rejected["eventType"], EventType.RESERVED)
+        self.assertFalse(rejected["details"]["success"])
+        self.assertIsNone(car.find_reserved_user("User2"))
         self.assertEqual(
             (depot_arrival["eventType"], depot_arrival["time"]),
             (EventType.ARRIVED, 1410),
         )
         self.assertEqual(car.stop, self.stop1)
+
+        self.assertTrue(sim.reservable("Stop2", "Stop3", dept=1510))
+        sim.reserve_user("User2", "DemandB", "Stop2", "Stop3", 1510)
+        (reservation,) = run(sim, until=1500)
+        self.assertTrue(reservation["details"]["success"])
+        (route,) = reservation["details"]["route"]
+        self.assertEqual((route["dept"], route["arrv"]), (1530, 1550))
         sim.ready_to_depart("User2")
 
         (pickup_departure,) = run(sim, until=1501)

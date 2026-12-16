@@ -88,7 +88,6 @@ class Car(Mobility):
         self.schedule = Schedule()
         self._initial_stop = stop
         self._stop: Stop | None = stop
-        self._moving: StopTime | None = None
         self._board_time: timedelta = board_time
         self._max_delay_time: timedelta = max_delay_time
         self._reserved_users: dict[str, User] = {}
@@ -151,7 +150,7 @@ class Car(Mobility):
 
     @property
     def moving(self):
-        return self._moving
+        return self.schedule.current if self.stop is None else None
 
     @property
     def waiting_until_scheduled(self):
@@ -172,13 +171,8 @@ class Car(Mobility):
                 self._passengers.pop(user.user_id)
                 self.events.arrived(mobility=self, user=user)
 
-        if self.schedule.opens_at is not None:
-            return
-
         if self.schedule:
-            # After a depot return there is no current passenger stop to finish.
-            current = self.schedule.current
-            self._start_schedule(self.stop if current else self.schedule.pop().stop)
+            self._start_schedule(self.stop)
         else:
             self.schedule.pop()
             assert not len(self.passengers), self.passengers
@@ -258,7 +252,7 @@ class Car(Mobility):
         if end is not None:
             yield self.env.timeout_until(end)
             self._depot_return = None
-        if self.moving or self.passengers or self.schedule.current is not None:
+        if self.stop is None or self.passengers or self.schedule.current is not None:
             # When service windows are consecutive, the car may already be serving
             # the next one while this closing timer is still pending.
             if end is not None:
@@ -279,13 +273,9 @@ class Car(Mobility):
         duration = self.network.duration(self.stop.stop_id, to.stop_id)
 
         self.events.departed(mobility=self)
-        self._moving = StopTime(
-            stop=to, arrival=self.env.datetime_from(self.env.now + duration)
-        )
         self._stop = None
         yield self.env.timeout(duration)
         self._stop = to
-        self._moving = None
         self.events.arrived(mobility=self)
 
         self.env.process(self.arrived())
@@ -538,10 +528,8 @@ class Car(Mobility):
         ):
             self.schedule.opens_at = opening
             self.env.process(self._start_schedule_at_opening(opening))
-        if self.schedule.opens_at is not None or (
-            self.moving and self.schedule.current is None
-        ):
-            # Keep pickups queued until opening or until the depot return is done.
+        if self.schedule.opens_at is not None:
+            # Keep pickups queued until service opens.
             self.schedule.stop_times = schedule
             return
 
@@ -777,6 +765,9 @@ class CarManager:
 
     def _cars_for_reservation(self):
         for car in self.mobilities.values():
+            # A moving car without a scheduled stop is returning to the depot.
+            if car.stop is None and car.schedule.current is None:
+                continue
             start, _ = car.window()
             # Keep the previous service's passengers and stops out of the next day's plan.
             if start is not None and (
