@@ -172,7 +172,8 @@ class Car(Mobility):
                 self.events.arrived(mobility=self, user=user)
 
         if self.schedule:
-            self.env.process(self.departed())
+            if not self._defer_schedule_until_opening():
+                self.env.process(self.departed())
         else:
             self.schedule.pop()
             assert not len(self.passengers), self.passengers
@@ -188,6 +189,10 @@ class Car(Mobility):
                     self.env.process(self._move_to_initial_stop(end_window))
 
     def _defer_schedule_until_opening(self):
+        # Only delay pickups. Continue serving passengers who are already onboard.
+        if self.passengers:
+            return False
+
         start_window, _ = self.window()
         if start_window is None or self.env.datetime_now >= start_window:
             return False
@@ -258,31 +263,26 @@ class Car(Mobility):
         if self._stop == self._initial_stop:
             return
 
-        yield from self._travel_to(self._initial_stop)
-        # The next reservation may need to wait after the car returns to the depot.
-        if self.schedule and self._defer_schedule_until_opening():
-            return
-        self.env.process(self.arrived())
+        # Route planning needs the depot arrival time while the vehicle is returning.
+        duration = self.network.duration(self._stop.stop_id, self._initial_stop.stop_id)
+        self.schedule.current = StopTime(
+            stop=self._initial_stop,
+            arrival=self.env.datetime_from(self.env.now + duration),
+        )
+        self.env.process(self.move(self._initial_stop))
 
     def move(self, to: Stop):
-        yield from self._travel_to(to)
-        self.env.process(self.arrived())
-
-    def _travel_to(self, to: Stop):
         assert self.stop
 
         duration = self.network.duration(self.stop.stop_id, to.stop_id)
 
         self.events.departed(mobility=self)
-        # A move without a scheduled stop still needs an arrival estimate for replanning.
-        if self.schedule.current is None:
-            self.schedule.current = StopTime(
-                stop=to, arrival=self.env.datetime_from(self.env.now + duration)
-            )
         self._stop = None
         yield self.env.timeout(duration)
         self._stop = to
         self.events.arrived(mobility=self)
+
+        self.env.process(self.arrived())
 
     def solve_new_route(self, new_user: User) -> Route | None:
         node_locations = []
