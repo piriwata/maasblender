@@ -94,6 +94,7 @@ class Car(Mobility):
         self._passengers: dict[str, User] = {}
         self._wait_until_scheduled: simpy.Process | None = None
         self._depot_return: simpy.Process | None = None
+        self._pending_schedule: list[StopTime] | None = None
 
     def __str__(self):
         reserved = [e.user_id for e in self._reserved_users.values()]
@@ -171,11 +172,12 @@ class Car(Mobility):
                 self.events.arrived(mobility=self, user=user)
 
         if self.schedule:
-            self.env.process(self._start_schedule(self.stop))
+            self._start_schedule(self.stop)
         else:
             self.schedule.pop()
             assert not len(self.passengers), self.passengers
-            assert not len(self.waiting_users), self.waiting_users
+            if self._pending_schedule is None:
+                assert not self.waiting_users, self.waiting_users
             start_window, _ = self.window()
             if self.stop != self._initial_stop and (
                 start_window is None or self.env.datetime_now < start_window
@@ -188,20 +190,7 @@ class Car(Mobility):
                 self.env.process(self._move_to_initial_stop())
 
     def _start_schedule(self, next_stop: Stop):
-        start_window, end_window = self.window()
-        # An empty vehicle waits until service opens before starting a pickup.
-        if (
-            not self.passengers
-            and start_window is not None
-            and self.env.datetime_now < start_window
-        ):
-            yield self.env.timeout_until(start_window)
-            current = self.schedule.current
-            # Replanning can leave the old stop in place with no pickup or drop-off.
-            if self.schedule and not (current.on or current.off):
-                current = self.schedule.pop()
-            next_stop = current.stop
-
+        _, end_window = self.window()
         if end_window is not None and self._depot_return is None:
             self._depot_return = self.env.process(
                 self._move_to_initial_stop(end_window)
@@ -209,6 +198,18 @@ class Car(Mobility):
         self.env.process(
             self.move(next_stop) if self.stop != next_stop else self.departed()
         )
+
+    def _start_schedule_at_opening(self, opening: datetime):
+        yield self.env.timeout_until(opening)
+        assert self.stop is not None, f"{self} is still moving at service opening"
+        assert self.schedule.current is None, (
+            f"{self} is still serving its previous schedule"
+        )
+        schedule = self._pending_schedule
+        assert schedule is not None
+        self._pending_schedule = None
+        self.schedule.update(schedule)
+        self._start_schedule(schedule[0].stop)
 
     def wait_until_scheduled(self):
         # wait until the scheduled arrival time
@@ -528,15 +529,24 @@ class Car(Mobility):
         # Ensure that the user has not already reserved
         assert user.user_id not in self.users
 
+        self._reserved_users.update({user.user_id: user})
+        opening, _ = self.window()
+        if self._pending_schedule is not None:
+            self._pending_schedule = schedule
+            return
+        if opening is not None and self.env.datetime_now < opening:
+            self._pending_schedule = schedule
+            self.env.process(self._start_schedule_at_opening(opening))
+            return
+
         # Start the new schedule when the car is idle or waiting for a pickup.
         if not self.schedule.current or self.waiting_until_scheduled:
             if self.waiting_until_scheduled:
                 self._wait_until_scheduled.interrupt()
 
-            self.env.process(self._start_schedule(schedule[0].stop))
+            self._start_schedule(schedule[0].stop)
 
         self.schedule.update(schedule)
-        self._reserved_users.update({user.user_id: user})
 
     def route_start_time(self, start_window: datetime):
         # A moving car becomes available at its next stop.
@@ -759,11 +769,20 @@ class CarManager:
         else:
             return self.minimum_delay_by_brute_force(user)
 
+    def _cars_for_reservation(self):
+        for car in self.mobilities.values():
+            start, _ = car.window()
+            # Keep the previous service's passengers and stops out of the next day's plan.
+            if start is not None and (
+                self.env.datetime_now >= start or not (car.schedule or car.passengers)
+            ):
+                yield car
+
     def minimum_delay_by_ortools(self, user: User) -> Evaluation | None:
         return min(
             (
                 Evaluation(mobility, route)
-                for mobility in self.mobilities.values()
+                for mobility in self._cars_for_reservation()
                 if (route := mobility.solve_new_route(user))
             ),
             default=None,
@@ -772,7 +791,7 @@ class CarManager:
     def minimum_delay_by_brute_force(self, user: User) -> Evaluation | None:
         delays = [
             Evaluation(car, route)
-            for car in self.mobilities.values()
+            for car in self._cars_for_reservation()
             for route in car.routes_appended_new_user(
                 user,
                 timeout_seconds=self.max_calculation_seconds,
