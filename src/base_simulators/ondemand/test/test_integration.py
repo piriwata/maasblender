@@ -171,6 +171,7 @@ class OneMobilityTestCase(unittest.TestCase):
         )
 
     def test_no_operation_without_reservations(self):
+        self.assertEqual(self.simulation.peek(), float("inf"))
         triggered_events = run(self.simulation, until=24 * 60)
         expected_events = []
         self.assertEqual(expected_events, triggered_events)
@@ -1895,6 +1896,30 @@ class OneMobilityTestCase(unittest.TestCase):
         self.assertEqual(  # at stop1
             self.simulation.car_manager.mobilities["trip"].stop, self.stop1
         )
+
+    def test_depot_return_on_first_service_day_after_two_days_off(self):
+        # The closing return should be scheduled even if service was unavailable at startup.
+        self.trip.service.append_exception(BASE_DATE, added=False)
+        self.trip.service.append_exception(BASE_DATE + timedelta(days=1), added=False)
+        self.trip.service.append_exception(BASE_DATE + timedelta(days=2))
+        sim = self.simulation
+        reopening_day = 2 * 24 * 60
+
+        self.assertEqual(run(sim, until=reopening_day + 480), [])
+        sim.reserve_user("User1", "DemandA", "Stop1", "Stop2", reopening_day + 490)
+        run(sim, until=reopening_day + 490)
+        sim.ready_to_depart("User1")
+        closing = reopening_day + 23 * 60
+        run(sim, until=closing)
+
+        car = sim.car_manager.mobilities["trip"]
+        self.assertEqual(car.stop, self.stop2)
+        departure, arrival = run(sim, until=closing + 31)
+        self.assertEqual(
+            [(event["eventType"], event["time"]) for event in (departure, arrival)],
+            [(EventType.DEPARTED, closing), (EventType.ARRIVED, closing + 30)],
+        )
+        self.assertEqual(car.stop, self.stop1)
 
     def test_reservation_during_depot_return_waits_for_next_opening(self):
         # A booking made during the closing depot return must allow that

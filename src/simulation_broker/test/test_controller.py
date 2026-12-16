@@ -1,10 +1,13 @@
 import random
 import unittest
+from unittest.mock import Mock, patch
 
 import pydantic
 import yaml
-from controller import SetupParser
+from controller import SetupParser, manager, step
+from engine import Runner, RunnerEngine
 from jschema import query
+from validation import EventValidator
 
 
 class SetupParserTestCase(unittest.TestCase):
@@ -90,6 +93,20 @@ dummy_ondemand:
                     "dummy_ondemand",
                 ],
             )
+
+
+class StepTestCase(unittest.IsolatedAsyncioTestCase):
+    async def test_step_with_no_pending_events(self):
+        runner = Mock(spec=Runner)
+        runner.peek.return_value = float("inf")
+        engine = RunnerEngine(writer=Mock(), validator=EventValidator())
+        engine.add_runner("ondemand", runner)
+
+        with patch.object(manager, "engine", engine):
+            result = await step()
+
+        self.assertEqual(result["now"], -1)
+        runner.step.assert_not_awaited()
 
 
 if __name__ == "__main__":

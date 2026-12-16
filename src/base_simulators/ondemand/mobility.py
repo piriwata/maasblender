@@ -95,18 +95,7 @@ class Car(Mobility):
         self._passengers: dict[str, User] = {}
         self._wait_until_scheduled: simpy.Process | None = None
         self._waiting_for_service = False
-        # GTFS can express closing after midnight on the preceding service date.
-        now = self.env.datetime_now
-        end_offset = trip.stop_time.end_window
-        service_day = (now - end_offset).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        end_window = service_day + end_offset
-        if end_window < now:
-            end_window += timedelta(days=1)
-        self.env.process(
-            self._move_to_initial_stop(end_window)
-        )  # move to initial stop at end_window
+        self._depot_return_at: datetime | None = None
 
     def __str__(self):
         reserved = [e.user_id for e in self._reserved_users.values()]
@@ -191,10 +180,15 @@ class Car(Mobility):
             self.schedule.pop()
             assert not len(self.passengers), self.passengers
             assert not len(self.waiting_users), self.waiting_users
-            start_window, _ = self.window()
-            if start_window is None or self.env.datetime_now < start_window:
-                # If the service ended in transit, the closing timer could not return the car.
-                self.env.process(self._move_to_initial_stop())
+            if self.stop != self._initial_stop:
+                start_window, end_window = self.window()
+                if start_window is None or self.env.datetime_now < start_window:
+                    # Return immediately if service ended while the car was busy.
+                    self.env.process(self._move_to_initial_stop())
+                elif self._depot_return_at != end_window:
+                    # Schedule at most one depot return for this closing time.
+                    self._depot_return_at = end_window
+                    self.env.process(self._move_to_initial_stop(end_window))
 
     def _defer_schedule_until_opening(self):
         start_window, _ = self.window()
@@ -256,13 +250,11 @@ class Car(Mobility):
         self.env.process(self.move(self.schedule.pop().stop))
 
     def _move_to_initial_stop(self, end: datetime | None = None):
-        if end:
+        if end is not None:
             yield self.env.timeout_until(end)
-            # next timing for moving to the initial stop
-            self.env.process(self._move_to_initial_stop(end + timedelta(days=1)))
-            service_date = (end - self._trip.stop_time.end_window).date()
-            if not self.trip(service_date):
+            if self._depot_return_at != end:
                 return
+            self._depot_return_at = None
         if self.moving or self.schedule or len(self.passengers) > 0:
             # moving to the initial stop after another schedule or drop all passengers
             return
