@@ -93,6 +93,9 @@ class OneMobilityTestCase(unittest.TestCase):
         return simulation
 
     def test_midnight_reservation_uses_latest_plan_at_opening(self):
+        # Keep the vehicle parked after a midnight booking. A second booking
+        # changes the first pickup, so the vehicle should follow the revised
+        # route at opening and match the quoted passenger times.
         for enable_ortools in (False, True):
             with self.subTest(enable_ortools=enable_ortools):
                 sim = self.make_simulation(enable_ortools)
@@ -142,6 +145,8 @@ class OneMobilityTestCase(unittest.TestCase):
                 self.assertEqual(car.stop, self.stop3)
 
     def test_pickup_at_opening_after_a_day_off(self):
+        # A passenger already waiting at the depot can board exactly when
+        # service resumes after a day off.
         self.trip.service.append_exception(self.base_datetime.date(), added=False)
         for enable_ortools in (False, True):
             with self.subTest(enable_ortools=enable_ortools):
@@ -167,6 +172,9 @@ class OneMobilityTestCase(unittest.TestCase):
                 )
 
     def test_overnight_service_opens_and_closes_on_a_calendar_day_off(self):
+        # The previous service day's 25:00-28:00 window still applies when
+        # the current calendar date has no service of its own. Check pickup
+        # at opening, the depot return at closing, and rejection afterward.
         next_day = self.base_datetime + timedelta(days=1)
         self.trip.service.append_exception(next_day.date(), added=False)
         trip = Trip(
@@ -1936,6 +1944,9 @@ class OneMobilityTestCase(unittest.TestCase):
         )
 
     def test_reservation_during_depot_return_waits_for_next_opening(self):
+        # A booking made during the closing depot return must allow that
+        # return to finish and hold the next pickup until the next opening.
+        # Check that the actual trip matches the quoted passenger times.
         for enable_ortools in (False, True):
             with self.subTest(enable_ortools=enable_ortools):
                 sim = self.make_simulation(enable_ortools)
