@@ -85,7 +85,6 @@ class Car(Mobility):
         self.events = queue
         self.capacity = capacity
         self.schedule = Schedule()
-        self._last_arrival_time = self.env.datetime_now
         self._initial_stop = stop
         self._stop: Stop | None = stop
         self._board_time: timedelta = board_time
@@ -115,7 +114,6 @@ class Car(Mobility):
             f"board_time={self._board_time}",
             f"max_delay_time={self._max_delay_time}",
             f"schedule={self.schedule}",
-            f"_last_arrival_time={self._last_arrival_time}",
             f"_reserved_users={self._reserved_users}",
             f"_waiting_users={self._waiting_users}",
             f"_passengers={self._passengers}",
@@ -172,8 +170,6 @@ class Car(Mobility):
             for user in users:
                 self._passengers.pop(user.user_id)
                 self.events.arrived(mobility=self, user=user)
-
-        self._last_arrival_time = self.env.datetime_now
 
         if self.schedule:
             self.env.process(self.departed())
@@ -285,7 +281,6 @@ class Car(Mobility):
             and self.schedule
             and self._defer_schedule_until_opening()
         ):
-            self._last_arrival_time = self.env.datetime_now
             return
         self.env.process(self.arrived())
 
