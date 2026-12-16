@@ -93,7 +93,6 @@ class Car(Mobility):
         self._waiting_users: dict[str, User] = {}
         self._passengers: dict[str, User] = {}
         self._wait_until_scheduled: simpy.Process | None = None
-        self._waiting_for_service = False
         self._depot_return_at: datetime | None = None
 
     def __str__(self):
@@ -195,7 +194,6 @@ class Car(Mobility):
             and start_window is not None
             and self.env.datetime_now < start_window
         ):
-            self._waiting_for_service = True
             self.env.process(self._start_schedule_at_opening(start_window))
         elif first_stop == self.stop:
             self.env.process(self.departed())
@@ -204,8 +202,11 @@ class Car(Mobility):
 
     def _start_schedule_at_opening(self, start_window: datetime):
         yield self.env.timeout_until(start_window)
-        self._waiting_for_service = False
-        next_stop = self.schedule.current.stop
+        current = self.schedule.current
+        # Replanning can leave the old stop in place with no pickup or drop-off.
+        if self.schedule and not (current.on or current.off):
+            current = self.schedule.pop()
+        next_stop = current.stop
         if next_stop == self.stop:
             yield from self.departed()
         else:
@@ -531,9 +532,6 @@ class Car(Mobility):
 
             self._start_schedule(schedule[0].stop)
 
-        if self._waiting_for_service:
-            # The car is stationary. The opening timer will read the latest plan.
-            self.schedule.current = None
         self.schedule.update(schedule)
         self._reserved_users.update({user.user_id: user})
 
