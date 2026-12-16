@@ -35,17 +35,25 @@ def run_until_reserved(simulation: Simulation):
                 return events
 
 
+def make_three_stop_network():
+    stops = {
+        stop_id: Stop(stop_id=stop_id, name=..., lat=..., lng=...)
+        for stop_id in ("Stop1", "Stop2", "Stop3")
+    }
+    network = Network()
+    network.add_edge("Stop1", "Stop2", 30, with_rev=True)
+    network.add_edge("Stop1", "Stop3", 15, with_rev=True)
+    network.add_edge("Stop2", "Stop3", 20, with_rev=True)
+    return stops, network
+
+
 class OneMobilityTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.base_datetime = datetime.combine(BASE_DATE, time())
-        self.stop1 = Stop(stop_id="Stop1", name=..., lat=..., lng=...)
-        self.stop2 = Stop(stop_id="Stop2", name=..., lat=..., lng=...)
-        self.stop3 = Stop(stop_id="Stop3", name=..., lat=..., lng=...)
-        self.stops = {"Stop1": self.stop1, "Stop2": self.stop2, "Stop3": self.stop3}
-        self.network = Network()
-        self.network.add_edge(self.stop1.stop_id, self.stop2.stop_id, 30, with_rev=True)
-        self.network.add_edge(self.stop1.stop_id, self.stop3.stop_id, 15, with_rev=True)
-        self.network.add_edge(self.stop2.stop_id, self.stop3.stop_id, 20, with_rev=True)
+        self.stops, self.network = make_three_stop_network()
+        self.stop1 = self.stops["Stop1"]
+        self.stop2 = self.stops["Stop2"]
+        self.stop3 = self.stops["Stop3"]
         self.trip = Trip(
             service=Service(
                 start_date=self.base_datetime.date(),
@@ -69,28 +77,23 @@ class OneMobilityTestCase(unittest.TestCase):
             ),
         )
 
-        self.simulation = self.make_simulation()
-
-    def make_simulation(self, start_time=None, trip=None):
-        trip = trip or self.trip
-        simulation = Simulation(
-            start_time=start_time or self.base_datetime,
+        self.simulation = Simulation(
+            start_time=self.base_datetime,
             enable_ortools=True,
             board_time=0,
             max_delay_time=30,
             network=self.network,
-            trips={"trip": trip},
+            trips={"trip": self.trip},
             settings=[
                 CarSetting(
                     mobility_id="trip",
-                    trip=trip,
+                    trip=self.trip,
                     capacity=2,
                     stop=self.stop1,
                 )
             ],
         )
-        simulation.start()
-        return simulation
+        self.simulation.start()
 
     def test_midnight_reservation_uses_latest_plan_at_opening(self):
         # Keep the vehicle parked after a midnight booking. A second booking
@@ -166,48 +169,6 @@ class OneMobilityTestCase(unittest.TestCase):
                 (EventType.DEPARTED, 1500, None),
             ],
         )
-
-    def test_overnight_service_opens_and_closes_on_a_calendar_day_off(self):
-        # The previous service day's 25:00-28:00 window still applies when
-        # the current calendar date has no service of its own. Check pickup
-        # at opening, the depot return at closing, and rejection afterward.
-        next_day = self.base_datetime + timedelta(days=1)
-        self.trip.service.append_exception(next_day.date(), added=False)
-        trip = Trip(
-            service=self.trip.service,
-            stop_time=self.trip.stop_time._replace(
-                start_window=timedelta(hours=25), end_window=timedelta(hours=28)
-            ),
-        )
-        sim = self.make_simulation(start_time=next_day, trip=trip)
-        car = sim.car_manager.mobilities["trip"]
-        sim.reserve_user("User1", "DemandA", "Stop2", "Stop3", 90)
-        (reservation,) = run(sim, until=60)
-        self.assertTrue(reservation["details"]["success"])
-        self.assertEqual(car.stop, self.stop1)
-        sim.ready_to_depart("User1")
-
-        events = run(sim, until=240)
-        self.assertEqual(
-            (events[0]["eventType"], events[0]["time"]),
-            (EventType.DEPARTED, 60),
-        )
-        self.assertEqual(car.stop, self.stop3)
-        depot_departure, depot_arrival = run(sim, until=256)
-        self.assertEqual(
-            (depot_departure["eventType"], depot_departure["time"]),
-            (EventType.DEPARTED, 240),
-        )
-        self.assertEqual(
-            (depot_arrival["eventType"], depot_arrival["time"]),
-            (EventType.ARRIVED, 255),
-        )
-        self.assertEqual(car.stop, self.stop1)
-
-        sim.reserve_user("User2", "DemandB", "Stop2", "Stop3", 300)
-        (result,) = run(sim, until=301)
-        self.assertFalse(result["details"]["success"])
-        self.assertEqual(car.stop, self.stop1)
 
     def test_no_operation_without_reservations(self):
         triggered_events = run(self.simulation, until=24 * 60)
@@ -1984,6 +1945,80 @@ class OneMobilityTestCase(unittest.TestCase):
                 (EventType.ARRIVED, route["arrv"]),
             ],
         )
+
+
+class OvernightServiceTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        stops, network = make_three_stop_network()
+        self.stop1 = stops["Stop1"]
+        self.stop3 = stops["Stop3"]
+        next_day = BASE_DATE + timedelta(days=1)
+        service = Service(
+            start_date=BASE_DATE,
+            end_date=next_day,
+            saturday=True,
+            sunday=True,
+        )
+        service.append_exception(next_day, added=False)
+        trip = Trip(
+            service=service,
+            stop_time=StopTime(
+                group=Group(group_id=..., name=..., locations=list(stops.values())),
+                start_window=timedelta(hours=25),
+                end_window=timedelta(hours=28),
+            ),
+        )
+        self.simulation = Simulation(
+            start_time=datetime.combine(next_day, time()),
+            enable_ortools=True,
+            board_time=0,
+            max_delay_time=30,
+            network=network,
+            trips={"trip": trip},
+            settings=[
+                CarSetting(
+                    mobility_id="trip",
+                    trip=trip,
+                    capacity=2,
+                    stop=self.stop1,
+                )
+            ],
+        )
+        self.simulation.start()
+
+    def test_overnight_service_opens_and_closes_on_a_calendar_day_off(self):
+        # The previous service day's 25:00-28:00 window still applies when
+        # the current calendar date has no service of its own. Check pickup
+        # at opening, the depot return at closing, and rejection afterward.
+        sim = self.simulation
+        car = sim.car_manager.mobilities["trip"]
+        sim.reserve_user("User1", "DemandA", "Stop2", "Stop3", 90)
+        (reservation,) = run(sim, until=60)
+        self.assertTrue(reservation["details"]["success"])
+        self.assertEqual(car.stop, self.stop1)
+        sim.ready_to_depart("User1")
+
+        events = run(sim, until=240)
+        self.assertEqual(
+            (events[0]["eventType"], events[0]["time"]),
+            (EventType.DEPARTED, 60),
+        )
+        self.assertEqual(car.stop, self.stop3)
+        depot_departure, depot_arrival = run(sim, until=256)
+        self.assertEqual(
+            (depot_departure["eventType"], depot_departure["time"]),
+            (EventType.DEPARTED, 240),
+        )
+        self.assertEqual(
+            (depot_arrival["eventType"], depot_arrival["time"]),
+            (EventType.ARRIVED, 255),
+        )
+        self.assertEqual(car.stop, self.stop1)
+
+        sim.reserve_user("User2", "DemandB", "Stop2", "Stop3", 300)
+        (result,) = run(sim, until=301)
+        self.assertFalse(result["details"]["success"])
+        self.assertEqual(car.stop, self.stop1)
 
 
 class TwoMobilityTestCase(unittest.TestCase):
