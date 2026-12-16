@@ -172,8 +172,7 @@ class Car(Mobility):
                 self.events.arrived(mobility=self, user=user)
 
         if self.schedule:
-            if not self._defer_schedule_until_opening():
-                self.env.process(self.departed())
+            self._start_schedule(self.stop)
         else:
             self.schedule.pop()
             assert not len(self.passengers), self.passengers
@@ -188,18 +187,20 @@ class Car(Mobility):
                     self._depot_return_at = end_window
                     self.env.process(self._move_to_initial_stop(end_window))
 
-    def _defer_schedule_until_opening(self):
-        # Only delay pickups. Continue serving passengers who are already onboard.
-        if self.passengers:
-            return False
-
+    def _start_schedule(self, first_stop: Stop):
         start_window, _ = self.window()
-        if start_window is None or self.env.datetime_now >= start_window:
-            return False
-
-        self._waiting_for_service = True
-        self.env.process(self._start_schedule_at_opening(start_window))
-        return True
+        # An empty vehicle waits until service opens before starting a pickup.
+        if (
+            not self.passengers
+            and start_window is not None
+            and self.env.datetime_now < start_window
+        ):
+            self._waiting_for_service = True
+            self.env.process(self._start_schedule_at_opening(start_window))
+        elif first_stop == self.stop:
+            self.env.process(self.departed())
+        else:
+            self.env.process(self.move(first_stop))
 
     def _start_schedule_at_opening(self, start_window: datetime):
         yield self.env.timeout_until(start_window)
@@ -528,12 +529,7 @@ class Car(Mobility):
             if self.waiting_until_scheduled:
                 self._wait_until_scheduled.interrupt()
 
-            if not self._defer_schedule_until_opening():
-                # If the pickup is at the current stop, proceed directly to departure.
-                next_stop = schedule[0].stop
-                self.env.process(
-                    self.move(next_stop) if self.stop != next_stop else self.departed()
-                )
+            self._start_schedule(schedule[0].stop)
 
         if self._waiting_for_service:
             # The car is stationary. The opening timer will read the latest plan.
