@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 class Schedule:
     current: StopTime | None = None
     stop_times: typing.Sequence[StopTime] = dataclasses.field(default_factory=list)
+    opens_at: datetime | None = None
 
     def __bool__(self):
         return bool(self.stop_times)
@@ -85,7 +86,6 @@ class Car(Mobility):
         self.events = queue
         self.capacity = capacity
         self.schedule = Schedule()
-        self._last_arrival_time = self.env.datetime_now
         self._initial_stop = stop
         self._stop: Stop | None = stop
         self._board_time: timedelta = board_time
@@ -94,10 +94,7 @@ class Car(Mobility):
         self._waiting_users: dict[str, User] = {}
         self._passengers: dict[str, User] = {}
         self._wait_until_scheduled: simpy.Process | None = None
-        _, end_window = self.window()
-        self.env.process(
-            self._move_to_initial_stop(end_window)
-        )  # move to initial stop at end_window
+        self._depot_return: simpy.Process | None = None
 
     def __str__(self):
         reserved = [e.user_id for e in self._reserved_users.values()]
@@ -117,7 +114,6 @@ class Car(Mobility):
             f"board_time={self._board_time}",
             f"max_delay_time={self._max_delay_time}",
             f"schedule={self.schedule}",
-            f"_last_arrival_time={self._last_arrival_time}",
             f"_reserved_users={self._reserved_users}",
             f"_waiting_users={self._waiting_users}",
             f"_passengers={self._passengers}",
@@ -154,7 +150,7 @@ class Car(Mobility):
 
     @property
     def moving(self):
-        return self.schedule.current if not self.stop else None
+        return self.schedule.current if self.stop is None else None
 
     @property
     def waiting_until_scheduled(self):
@@ -168,24 +164,48 @@ class Car(Mobility):
         self._waiting_users.update({user.user_id: user})
 
     def arrived(self):
+        # Let passengers whose destination is this stop get off.
         if users := [user for user in self.passengers if user.dst == self.stop]:
             yield self.env.timeout(self.board_time.total_seconds() / 60)
             for user in users:
                 self._passengers.pop(user.user_id)
                 self.events.arrived(mobility=self, user=user)
 
-        self._last_arrival_time = self.env.datetime_now
-
         if self.schedule:
-            self.env.process(self.departed())
+            self._start_schedule(self.stop)
         else:
             self.schedule.pop()
             assert not len(self.passengers), self.passengers
-            assert not len(self.waiting_users), self.waiting_users
-            _, end_window = self.window()
-            if end_window < self.env.datetime_now:
-                # move to initial after end window (fail-safe: avoid arrival after end window in reserve)
+            assert not self.waiting_users, self.waiting_users
+            start_window, _ = self.window()
+            if self.stop != self._initial_stop and (
+                start_window is None or self.env.datetime_now < start_window
+            ):
+                # Fail-safe: return to the depot if service ended while the car was busy.
+                logger.warning(
+                    "Car %s became idle outside service hours; returning to the depot.",
+                    self.mobility_id,
+                )
                 self.env.process(self._move_to_initial_stop())
+
+    def _start_schedule(self, next_stop: Stop):
+        _, end_window = self.window()
+        if end_window is not None and self._depot_return is None:
+            self._depot_return = self.env.process(
+                self._move_to_initial_stop(end_window)
+            )
+        self.env.process(
+            self.move(next_stop) if self.stop != next_stop else self.departed()
+        )
+
+    def _start_schedule_at_opening(self, opening: datetime):
+        yield self.env.timeout_until(opening)
+        assert self.stop is not None, f"{self} is still moving at service opening"
+        assert self.schedule.current is None, (
+            f"{self} is still serving its previous schedule"
+        )
+        self.schedule.opens_at = None
+        self._start_schedule(self.schedule.pop().stop)
 
     def wait_until_scheduled(self):
         # wait until the scheduled arrival time
@@ -229,15 +249,23 @@ class Car(Mobility):
         self.env.process(self.move(self.schedule.pop().stop))
 
     def _move_to_initial_stop(self, end: datetime | None = None):
-        if end:
+        if end is not None:
             yield self.env.timeout_until(end)
-            # next timing for moving to the initial stop
-            self.env.process(self._move_to_initial_stop(end + timedelta(days=1)))
-        if self.moving or self.schedule or len(self.passengers) > 0:
-            # moving to the initial stop after another schedule or drop all passengers
+            self._depot_return = None
+        if self.stop is None or self.passengers or self.schedule.current is not None:
+            # When service windows are consecutive, the car may already be serving
+            # the next one while this closing timer is still pending.
+            if end is not None:
+                start_window, end_window = self.window()
+                if start_window is not None and start_window <= self.env.datetime_now:
+                    self._depot_return = self.env.process(
+                        self._move_to_initial_stop(end_window)
+                    )
             return
-        if self._stop != self._initial_stop:
-            self.env.process(self.move(self._initial_stop))
+        if self._stop == self._initial_stop:
+            return
+
+        self.env.process(self.move(self._initial_stop))
 
     def move(self, to: Stop):
         assert self.stop
@@ -245,11 +273,6 @@ class Car(Mobility):
         duration = self.network.duration(self.stop.stop_id, to.stop_id)
 
         self.events.departed(mobility=self)
-        if not self.schedule.current:
-            # non-scheduled move (for move to initial stop)
-            self.schedule.current = StopTime(
-                stop=to, arrival=self.env.datetime_from(self.env.now + duration)
-            )
         self._stop = None
         yield self.env.timeout(duration)
         self._stop = to
@@ -298,6 +321,10 @@ class Car(Mobility):
         if window_start is None and window_end is None:
             return None
 
+        start_time = self.route_start_time(window_start)
+        if start_time >= window_end:
+            return None
+
         window_end_secs = self.env.elapsed_secs(window_end)
         if (
             self.env.elapsed_secs(new_user.desired_dept) > window_end_secs
@@ -319,15 +346,6 @@ class Car(Mobility):
         )
         time_dimension = routing.GetDimensionOrDie(dimension_name)
 
-        # Determine the route start time based on the vehicle's current state.
-        # If the vehicle is already moving, use its scheduled arrival time as the start time.
-        # Otherwise, use the current time if it is after the time window start;
-        # if not, use the window start time to ensure the route does not begin too early.
-        if to := self.moving:
-            start_time = to.arrival
-        else:
-            now = self.env.datetime_now
-            start_time = max(window_start, now)
         time_dimension.CumulVar(routing.Start(0)).SetValue(
             self.env.elapsed_secs(start_time)
         )
@@ -501,28 +519,41 @@ class Car(Mobility):
         # Ensure that the user has not already reserved
         assert user.user_id not in self.users
 
-        # If there's no current schedule or the bus is in a waiting state, initiate the new schedule
-        # The absence of self.schedule.current indicates the bus is idle.
-        # self.wait_until_scheduled indicates whether the bus is waiting or not.
+        self._reserved_users.update({user.user_id: user})
+        opening, _ = self.window()
+        if (
+            self.schedule.opens_at is None
+            and opening is not None
+            and self.env.datetime_now < opening
+        ):
+            self.schedule.opens_at = opening
+            self.env.process(self._start_schedule_at_opening(opening))
+        if self.schedule.opens_at is not None:
+            # Keep pickups queued until service opens.
+            self.schedule.stop_times = schedule
+            return
+
+        # Start the new schedule when the car is idle or waiting for a pickup.
         if not self.schedule.current or self.waiting_until_scheduled:
             if self.waiting_until_scheduled:
                 self._wait_until_scheduled.interrupt()
 
-            # If the next stop differs from the current stop, move to the next stop; otherwise, proceed with departure
-            next_stop = schedule[0].stop
-            self.env.process(
-                self.move(next_stop) if self.stop != next_stop else self.departed()
-            )
+            self._start_schedule(schedule[0].stop)
 
         self.schedule.update(schedule)
-        self._reserved_users.update({user.user_id: user})
+
+    def route_start_time(self, start_window: datetime):
+        # A moving car becomes available at its next stop.
+        # A new route can start when the car is available and service is open.
+        available_at = self.moving.arrival if self.moving else self.env.datetime_now
+        return max(start_window, available_at)
 
     def window(self) -> tuple[datetime | None, datetime | None]:
         now = self.env.datetime_now
         today = now.replace(hour=0, minute=0, second=0, microsecond=0)
         if trip := self.trip(today.date() - timedelta(days=1)):
-            # yesterday's after midnight
-            start_window = today
+            # Yesterday's service can start or end after midnight.
+            start_window = today + trip.stop_time.start_window - timedelta(days=1)
             end_window = today + trip.stop_time.end_window - timedelta(days=1)
             if now < end_window:
                 return start_window, end_window
@@ -611,17 +642,10 @@ class Evaluation:
         if start_window is None:
             return
 
-        if to := self.car.moving:
-            # If on moving, set to the next stop and time.
-            previous = StopTime(stop=to.stop, departure=to.arrival)
-        else:
-            # If not on moving, set to the current stop and time.
-            now = self.car.env.datetime_now
-            if now >= start_window:
-                previous = StopTime(stop=car.stop, departure=now)
-            else:
-                # wait till start time
-                previous = StopTime(stop=car.stop, departure=start_window)
+        previous = StopTime(
+            stop=car.moving.stop if car.moving else car.stop,
+            departure=car.route_start_time(start_window),
+        )
 
         for previous_stop_time, stop_time in zip(
             [previous] + plan.stop_times, plan.stop_times
@@ -739,11 +763,24 @@ class CarManager:
         else:
             return self.minimum_delay_by_brute_force(user)
 
+    def _cars_for_reservation(self):
+        for car in self.mobilities.values():
+            # A moving car without a scheduled stop is returning to the depot.
+            if car.stop is None and car.schedule.current is None:
+                continue
+            start, _ = car.window()
+            # Keep the previous service's passengers and stops out of the next day's plan.
+            if start is not None and (
+                self.env.datetime_now >= start
+                or not (car.schedule.current or car.passengers)
+            ):
+                yield car
+
     def minimum_delay_by_ortools(self, user: User) -> Evaluation | None:
         return min(
             (
                 Evaluation(mobility, route)
-                for mobility in self.mobilities.values()
+                for mobility in self._cars_for_reservation()
                 if (route := mobility.solve_new_route(user))
             ),
             default=None,
@@ -752,7 +789,7 @@ class CarManager:
     def minimum_delay_by_brute_force(self, user: User) -> Evaluation | None:
         delays = [
             Evaluation(car, route)
-            for car in self.mobilities.values()
+            for car in self._cars_for_reservation()
             for route in car.routes_appended_new_user(
                 user,
                 timeout_seconds=self.max_calculation_seconds,
