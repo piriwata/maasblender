@@ -95,7 +95,18 @@ class Car(Mobility):
         self._passengers: dict[str, User] = {}
         self._wait_until_scheduled: simpy.Process | None = None
         self._waiting_for_service = False
-        self.env.process(self._return_to_initial_stop_at_close())
+        # GTFS can express closing after midnight on the preceding service date.
+        now = self.env.datetime_now
+        end_offset = trip.stop_time.end_window
+        service_day = (now - end_offset).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        end_window = service_day + end_offset
+        if end_window < now:
+            end_window += timedelta(days=1)
+        self.env.process(
+            self._move_to_initial_stop(end_window)
+        )  # move to initial stop at end_window
 
     def __str__(self):
         reserved = [e.user_id for e in self._reserved_users.values()]
@@ -185,7 +196,7 @@ class Car(Mobility):
             start_window, _ = self.window()
             if start_window is None or self.env.datetime_now < start_window:
                 # If the service ended in transit, the closing timer could not return the car.
-                self._move_to_initial_stop()
+                self.env.process(self._move_to_initial_stop())
 
     def _defer_schedule_until_opening(self):
         start_window, _ = self.window()
@@ -246,21 +257,14 @@ class Car(Mobility):
 
         self.env.process(self.move(self.schedule.pop().stop))
 
-    def _return_to_initial_stop_at_close(self):
-        # GTFS can express closing after midnight on the preceding service date.
-        end_offset = self._trip.stop_time.end_window
-        service_day = (self.env.datetime_now - end_offset).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        if service_day + end_offset < self.env.datetime_now:
-            service_day += timedelta(days=1)
-        while True:
-            yield self.env.timeout_until(service_day + end_offset)
-            if self.trip(service_day.date()):
-                self._move_to_initial_stop()
-            service_day += timedelta(days=1)
-
-    def _move_to_initial_stop(self):
+    def _move_to_initial_stop(self, end: datetime | None = None):
+        if end:
+            yield self.env.timeout_until(end)
+            # next timing for moving to the initial stop
+            self.env.process(self._move_to_initial_stop(end + timedelta(days=1)))
+            service_date = (end - self._trip.stop_time.end_window).date()
+            if not self.trip(service_date):
+                return
         if self.moving or self.schedule or len(self.passengers) > 0:
             # moving to the initial stop after another schedule or drop all passengers
             return
@@ -273,6 +277,7 @@ class Car(Mobility):
         duration = self.network.duration(self.stop.stop_id, to.stop_id)
 
         self.events.departed(mobility=self)
+        # A move without a scheduled stop is a return to the initial stop.
         returning_to_depot = self.schedule.current is None
         if returning_to_depot:
             self.schedule.current = StopTime(
@@ -524,11 +529,13 @@ class Car(Mobility):
         # Ensure that the user has not already reserved
         assert user.user_id not in self.users
 
+        # Start the new schedule when the car is idle or waiting for a pickup.
         if not self.schedule.current or self.waiting_until_scheduled:
             if self.waiting_until_scheduled:
                 self._wait_until_scheduled.interrupt()
 
             if not self._defer_schedule_until_opening():
+                # If the pickup is at the current stop, proceed directly to departure.
                 next_stop = schedule[0].stop
                 self.env.process(
                     self.move(next_stop) if self.stop != next_stop else self.departed()
@@ -541,18 +548,30 @@ class Car(Mobility):
         self._reserved_users.update({user.user_id: user})
 
     def route_start_time(self, start_window: datetime):
+        # A moving car becomes available at its next stop.
+        # A new route can start when the car is available and service is open.
         available_at = self.moving.arrival if self.moving else self.env.datetime_now
         return max(start_window, available_at)
 
     def window(self) -> tuple[datetime | None, datetime | None]:
         now = self.env.datetime_now
         today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        for offset in (-1, 0, 1):
-            service_day = today + timedelta(days=offset)
-            if trip := self.trip(service_day.date()):
-                end_window = service_day + trip.stop_time.end_window
-                if now < end_window:
-                    return service_day + trip.stop_time.start_window, end_window
+        if trip := self.trip(today.date() - timedelta(days=1)):
+            # Yesterday's service can start or end after midnight.
+            start_window = today + trip.stop_time.start_window - timedelta(days=1)
+            end_window = today + trip.stop_time.end_window - timedelta(days=1)
+            if now < end_window:
+                return start_window, end_window
+        if trip := self.trip(today.date()):
+            start_window = today + trip.stop_time.start_window
+            end_window = today + trip.stop_time.end_window
+            if now < end_window:
+                return start_window, end_window
+        if trip := self.trip(today.date() + timedelta(days=1)):
+            # today's after midnight, maybe long time delay
+            start_window = today + trip.stop_time.start_window + timedelta(days=1)
+            end_window = today + trip.stop_time.end_window + timedelta(days=1)
+            return start_window, end_window
         return None, None
 
 
