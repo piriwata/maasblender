@@ -76,8 +76,8 @@ class RunnerEngine:
 
         # step the simulator with the lowest peek() value
         runner, min_peek = min(zip(self._runners.values(), peeks), key=lambda e: e[1])
-        # Skip stepping when there is no event or the next event is after the time limit.
-        if min_peek == float("inf") or (until and min_peek > until):
+        # If the next event is after the value of until, returns the scheduled time of it
+        if until and min_peek > until:
             return min_peek
 
         now, events = await runner.step()
