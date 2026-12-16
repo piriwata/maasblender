@@ -176,7 +176,7 @@ class Car(Mobility):
         self._reserved_users.pop(user.user_id)
         self._waiting_users.update({user.user_id: user})
 
-    def arrived(self, returning_to_depot: bool):
+    def arrived(self):
         if users := [user for user in self.passengers if user.dst == self.stop]:
             yield self.env.timeout(self.board_time.total_seconds() / 60)
             for user in users:
@@ -186,8 +186,6 @@ class Car(Mobility):
         self._last_arrival_time = self.env.datetime_now
 
         if self.schedule:
-            if returning_to_depot and self._defer_schedule_until_opening():
-                return
             self.env.process(self.departed())
         else:
             self.schedule.pop()
@@ -288,7 +286,15 @@ class Car(Mobility):
         self._stop = to
         self.events.arrived(mobility=self)
 
-        self.env.process(self.arrived(returning_to_depot))
+        # A reservation made during the depot return may start in the next service window.
+        if (
+            returning_to_depot
+            and self.schedule
+            and self._defer_schedule_until_opening()
+        ):
+            self._last_arrival_time = self.env.datetime_now
+            return
+        self.env.process(self.arrived())
 
     def solve_new_route(self, new_user: User) -> Route | None:
         node_locations = []
