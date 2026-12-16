@@ -69,23 +69,145 @@ class OneMobilityTestCase(unittest.TestCase):
             ),
         )
 
-        self.simulation = Simulation(
-            start_time=self.base_datetime,
-            enable_ortools=True,
+        self.simulation = self.make_simulation(enable_ortools=True)
+
+    def make_simulation(self, enable_ortools, start_time=None, trip=None):
+        trip = trip or self.trip
+        simulation = Simulation(
+            start_time=start_time or self.base_datetime,
+            enable_ortools=enable_ortools,
             board_time=0,
             max_delay_time=30,
             network=self.network,
-            trips={"trip": self.trip},
+            trips={"trip": trip},
             settings=[
                 CarSetting(
                     mobility_id="trip",
-                    trip=self.trip,
+                    trip=trip,
                     capacity=2,
-                    stop=self.stops["Stop1"],
+                    stop=self.stop1,
                 )
             ],
         )
-        self.simulation.start()
+        simulation.start()
+        return simulation
+
+    def test_midnight_reservation_uses_latest_plan_at_opening(self):
+        for enable_ortools in (False, True):
+            with self.subTest(enable_ortools=enable_ortools):
+                sim = self.make_simulation(enable_ortools)
+                car = sim.car_manager.mobilities["trip"]
+                sim.reserve_user("User1", "DemandA", "Stop2", "Stop3", 110)
+                (first_reservation,) = run(sim, until=30)
+                self.assertEqual(first_reservation["time"], 0)
+                self.assertTrue(first_reservation["details"]["success"])
+                self.assertEqual(car.stop, self.stop1)
+
+                sim.reserve_user("User2", "DemandB", "Stop3", "Stop2", 75)
+                (second_reservation,) = run(sim, until=60)
+                (route,) = second_reservation["details"]["route"]
+                self.assertEqual((route["dept"], route["arrv"]), (75, 95))
+                self.assertEqual(car.stop, self.stop1)
+
+                sim.ready_to_depart("User2")
+                sim.ready_to_depart("User1")
+                events = run(sim, until=131)
+                vehicle_events = [
+                    (
+                        event["eventType"],
+                        event["time"],
+                        event["details"]["location"]["locationId"],
+                    )
+                    for event in events
+                    if event["details"]["userId"] is None
+                ]
+                self.assertEqual(
+                    vehicle_events[:2],
+                    [
+                        (EventType.DEPARTED, 60, "Stop1"),
+                        (EventType.ARRIVED, 75, "Stop3"),
+                    ],
+                )
+                self.assertEqual(
+                    [
+                        (event["eventType"], event["time"])
+                        for event in events
+                        if event["details"]["userId"] == "User2"
+                    ],
+                    [
+                        (EventType.DEPARTED, route["dept"]),
+                        (EventType.ARRIVED, route["arrv"]),
+                    ],
+                )
+                self.assertEqual(car.stop, self.stop3)
+
+    def test_pickup_at_opening_after_a_day_off(self):
+        self.trip.service.append_exception(self.base_datetime.date(), added=False)
+        for enable_ortools in (False, True):
+            with self.subTest(enable_ortools=enable_ortools):
+                sim = self.make_simulation(enable_ortools)
+                car = sim.car_manager.mobilities["trip"]
+                sim.reserve_user("User1", "DemandA", "Stop1", "Stop2", 1500)
+                (reservation,) = run(sim, until=1)
+                self.assertTrue(reservation["details"]["success"])
+                sim.ready_to_depart("User1")
+
+                self.assertEqual(run(sim, until=1500), [])
+                self.assertEqual(car.stop, self.stop1)
+                passenger_departure, vehicle_departure = run(sim, until=1501)
+                self.assertEqual(
+                    [
+                        (e["eventType"], e["time"], e["details"]["userId"])
+                        for e in (passenger_departure, vehicle_departure)
+                    ],
+                    [
+                        (EventType.DEPARTED, 1500, "User1"),
+                        (EventType.DEPARTED, 1500, None),
+                    ],
+                )
+
+    def test_overnight_service_opens_and_closes_on_a_calendar_day_off(self):
+        next_day = self.base_datetime + timedelta(days=1)
+        self.trip.service.append_exception(next_day.date(), added=False)
+        trip = Trip(
+            service=self.trip.service,
+            stop_time=self.trip.stop_time._replace(
+                start_window=timedelta(hours=25), end_window=timedelta(hours=28)
+            ),
+        )
+        for enable_ortools in (False, True):
+            with self.subTest(enable_ortools=enable_ortools):
+                sim = self.make_simulation(
+                    enable_ortools, start_time=next_day, trip=trip
+                )
+                car = sim.car_manager.mobilities["trip"]
+                sim.reserve_user("User1", "DemandA", "Stop2", "Stop3", 90)
+                (reservation,) = run(sim, until=60)
+                self.assertTrue(reservation["details"]["success"])
+                self.assertEqual(car.stop, self.stop1)
+                sim.ready_to_depart("User1")
+
+                events = run(sim, until=240)
+                self.assertEqual(
+                    (events[0]["eventType"], events[0]["time"]),
+                    (EventType.DEPARTED, 60),
+                )
+                self.assertEqual(car.stop, self.stop3)
+                depot_departure, depot_arrival = run(sim, until=256)
+                self.assertEqual(
+                    (depot_departure["eventType"], depot_departure["time"]),
+                    (EventType.DEPARTED, 240),
+                )
+                self.assertEqual(
+                    (depot_arrival["eventType"], depot_arrival["time"]),
+                    (EventType.ARRIVED, 255),
+                )
+                self.assertEqual(car.stop, self.stop1)
+
+                sim.reserve_user("User2", "DemandB", "Stop2", "Stop3", 300)
+                (result,) = run(sim, until=301)
+                self.assertFalse(result["details"]["success"])
+                self.assertEqual(car.stop, self.stop1)
 
     def test_no_operation_without_reservations(self):
         triggered_events = run(self.simulation, until=24 * 60)
@@ -1813,47 +1935,54 @@ class OneMobilityTestCase(unittest.TestCase):
             self.simulation.car_manager.mobilities["trip"].stop, self.stop1
         )
 
-    def test_initial_stop2(self):
-        run(self.simulation, until=480.0)
+    def test_reservation_during_depot_return_waits_for_next_opening(self):
+        for enable_ortools in (False, True):
+            with self.subTest(enable_ortools=enable_ortools):
+                sim = self.make_simulation(enable_ortools)
+                car = sim.car_manager.mobilities["trip"]
+                run(sim, until=480)
+                sim.reserve_user("User1", "DemandA", "Stop1", "Stop2", 490)
+                run(sim, until=490)
+                sim.ready_to_depart("User1")
 
-        self.simulation.reserve_user(
-            user_id="User1",
-            demand_id="DemandA",
-            org="Stop1",
-            dst="Stop2",
-            dept=490.0,
-        )
+                run(sim, until=1380)
+                self.assertEqual(car.stop, self.stop2)
+                (departure,) = run(sim, until=1390)
+                self.assertEqual(
+                    (departure["eventType"], departure["time"]),
+                    (EventType.DEPARTED, 1380),
+                )
+                self.assertIsNone(car.stop)
 
-        run(self.simulation, until=490.0)
-        self.simulation.ready_to_depart(user_id="User1")
+                sim.reserve_user("User2", "DemandB", "Stop2", "Stop3", 1510)
+                reservation, depot_arrival = run(sim, until=1500)
+                (route,) = reservation["details"]["route"]
+                self.assertEqual((route["dept"], route["arrv"]), (1530, 1550))
+                self.assertEqual(
+                    (depot_arrival["eventType"], depot_arrival["time"]),
+                    (EventType.ARRIVED, 1410),
+                )
+                self.assertEqual(car.stop, self.stop1)
+                sim.ready_to_depart("User2")
 
-        run(self.simulation, until=1440.0 - 60)  # end_window
-
-        # at stop2 before end window
-        self.assertEqual(
-            self.simulation.car_manager.mobilities["trip"].stop, self.stop2
-        )
-
-        run(self.simulation, until=1440.0 + 20.0)
-        self.simulation.reserve_user(
-            user_id="User2",
-            demand_id="DemandB",
-            org="Stop2",
-            dst="Stop3",
-            dept=1440.0 + 70.0,
-        )
-        run(self.simulation, until=1440.0 + 20.1)
-        self.assertEqual(  # moving to stop2
-            self.simulation.car_manager.mobilities["trip"].stop, None
-        )
-        run(self.simulation, until=1440.0 + 50.1)  # arrive at stop2 and wait for User2
-        self.assertEqual(  # at stop2
-            self.simulation.car_manager.mobilities["trip"].stop, self.stop2
-        )
-        self.simulation.reservable(self.stop1.stop_id, self.stop2.stop_id)
-        self.assertEqual(  # also at stop2
-            self.simulation.car_manager.mobilities["trip"].stop, self.stop2
-        )
+                (pickup_departure,) = run(sim, until=1501)
+                self.assertEqual(
+                    (pickup_departure["eventType"], pickup_departure["time"]),
+                    (EventType.DEPARTED, 1500),
+                )
+                self.assertIsNone(car.stop)
+                events = run(sim, until=1551)
+                self.assertEqual(
+                    [
+                        (event["eventType"], event["time"])
+                        for event in events
+                        if event["details"]["userId"] == "User2"
+                    ],
+                    [
+                        (EventType.DEPARTED, route["dept"]),
+                        (EventType.ARRIVED, route["arrv"]),
+                    ],
+                )
 
 
 class TwoMobilityTestCase(unittest.TestCase):

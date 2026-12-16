@@ -94,10 +94,8 @@ class Car(Mobility):
         self._waiting_users: dict[str, User] = {}
         self._passengers: dict[str, User] = {}
         self._wait_until_scheduled: simpy.Process | None = None
-        _, end_window = self.window()
-        self.env.process(
-            self._move_to_initial_stop(end_window)
-        )  # move to initial stop at end_window
+        self._waiting_for_service = False
+        self.env.process(self._return_to_initial_stop_at_close())
 
     def __str__(self):
         reserved = [e.user_id for e in self._reserved_users.values()]
@@ -167,7 +165,7 @@ class Car(Mobility):
         self._reserved_users.pop(user.user_id)
         self._waiting_users.update({user.user_id: user})
 
-    def arrived(self):
+    def arrived(self, returning_to_depot: bool):
         if users := [user for user in self.passengers if user.dst == self.stop]:
             yield self.env.timeout(self.board_time.total_seconds() / 60)
             for user in users:
@@ -177,15 +175,35 @@ class Car(Mobility):
         self._last_arrival_time = self.env.datetime_now
 
         if self.schedule:
+            if returning_to_depot and self._defer_schedule_until_opening():
+                return
             self.env.process(self.departed())
         else:
             self.schedule.pop()
             assert not len(self.passengers), self.passengers
             assert not len(self.waiting_users), self.waiting_users
-            _, end_window = self.window()
-            if end_window < self.env.datetime_now:
-                # move to initial after end window (fail-safe: avoid arrival after end window in reserve)
-                self.env.process(self._move_to_initial_stop())
+            start_window, _ = self.window()
+            if start_window is None or self.env.datetime_now < start_window:
+                # If the service ended in transit, the closing timer could not return the car.
+                self._move_to_initial_stop()
+
+    def _defer_schedule_until_opening(self):
+        start_window, _ = self.window()
+        if start_window is None or self.env.datetime_now >= start_window:
+            return False
+
+        self._waiting_for_service = True
+        self.env.process(self._start_schedule_at_opening(start_window))
+        return True
+
+    def _start_schedule_at_opening(self, start_window: datetime):
+        yield self.env.timeout_until(start_window)
+        self._waiting_for_service = False
+        next_stop = self.schedule.current.stop
+        if next_stop == self.stop:
+            yield from self.departed()
+        else:
+            yield from self.move(next_stop)
 
     def wait_until_scheduled(self):
         # wait until the scheduled arrival time
@@ -228,11 +246,21 @@ class Car(Mobility):
 
         self.env.process(self.move(self.schedule.pop().stop))
 
-    def _move_to_initial_stop(self, end: datetime | None = None):
-        if end:
-            yield self.env.timeout_until(end)
-            # next timing for moving to the initial stop
-            self.env.process(self._move_to_initial_stop(end + timedelta(days=1)))
+    def _return_to_initial_stop_at_close(self):
+        # GTFS can express closing after midnight on the preceding service date.
+        end_offset = self._trip.stop_time.end_window
+        service_day = (self.env.datetime_now - end_offset).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        if service_day + end_offset < self.env.datetime_now:
+            service_day += timedelta(days=1)
+        while True:
+            yield self.env.timeout_until(service_day + end_offset)
+            if self.trip(service_day.date()):
+                self._move_to_initial_stop()
+            service_day += timedelta(days=1)
+
+    def _move_to_initial_stop(self):
         if self.moving or self.schedule or len(self.passengers) > 0:
             # moving to the initial stop after another schedule or drop all passengers
             return
@@ -245,8 +273,8 @@ class Car(Mobility):
         duration = self.network.duration(self.stop.stop_id, to.stop_id)
 
         self.events.departed(mobility=self)
-        if not self.schedule.current:
-            # non-scheduled move (for move to initial stop)
+        returning_to_depot = self.schedule.current is None
+        if returning_to_depot:
             self.schedule.current = StopTime(
                 stop=to, arrival=self.env.datetime_from(self.env.now + duration)
             )
@@ -255,7 +283,7 @@ class Car(Mobility):
         self._stop = to
         self.events.arrived(mobility=self)
 
-        self.env.process(self.arrived())
+        self.env.process(self.arrived(returning_to_depot))
 
     def solve_new_route(self, new_user: User) -> Route | None:
         node_locations = []
@@ -298,6 +326,10 @@ class Car(Mobility):
         if window_start is None and window_end is None:
             return None
 
+        start_time = self.route_start_time(window_start)
+        if start_time >= window_end:
+            return None
+
         window_end_secs = self.env.elapsed_secs(window_end)
         if (
             self.env.elapsed_secs(new_user.desired_dept) > window_end_secs
@@ -319,15 +351,6 @@ class Car(Mobility):
         )
         time_dimension = routing.GetDimensionOrDie(dimension_name)
 
-        # Determine the route start time based on the vehicle's current state.
-        # If the vehicle is already moving, use its scheduled arrival time as the start time.
-        # Otherwise, use the current time if it is after the time window start;
-        # if not, use the window start time to ensure the route does not begin too early.
-        if to := self.moving:
-            start_time = to.arrival
-        else:
-            now = self.env.datetime_now
-            start_time = max(window_start, now)
         time_dimension.CumulVar(routing.Start(0)).SetValue(
             self.env.elapsed_secs(start_time)
         )
@@ -501,41 +524,35 @@ class Car(Mobility):
         # Ensure that the user has not already reserved
         assert user.user_id not in self.users
 
-        # If there's no current schedule or the bus is in a waiting state, initiate the new schedule
-        # The absence of self.schedule.current indicates the bus is idle.
-        # self.wait_until_scheduled indicates whether the bus is waiting or not.
         if not self.schedule.current or self.waiting_until_scheduled:
             if self.waiting_until_scheduled:
                 self._wait_until_scheduled.interrupt()
 
-            # If the next stop differs from the current stop, move to the next stop; otherwise, proceed with departure
-            next_stop = schedule[0].stop
-            self.env.process(
-                self.move(next_stop) if self.stop != next_stop else self.departed()
-            )
+            if not self._defer_schedule_until_opening():
+                next_stop = schedule[0].stop
+                self.env.process(
+                    self.move(next_stop) if self.stop != next_stop else self.departed()
+                )
 
+        if self._waiting_for_service:
+            # The car is stationary. The opening timer will read the latest plan.
+            self.schedule.current = None
         self.schedule.update(schedule)
         self._reserved_users.update({user.user_id: user})
+
+    def route_start_time(self, start_window: datetime):
+        available_at = self.moving.arrival if self.moving else self.env.datetime_now
+        return max(start_window, available_at)
 
     def window(self) -> tuple[datetime | None, datetime | None]:
         now = self.env.datetime_now
         today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        if trip := self.trip(today.date() - timedelta(days=1)):
-            # yesterday's after midnight
-            start_window = today
-            end_window = today + trip.stop_time.end_window - timedelta(days=1)
-            if now < end_window:
-                return start_window, end_window
-        if trip := self.trip(today.date()):
-            start_window = today + trip.stop_time.start_window
-            end_window = today + trip.stop_time.end_window
-            if now < end_window:
-                return start_window, end_window
-        if trip := self.trip(today.date() + timedelta(days=1)):
-            # today's after midnight, maybe long time delay
-            start_window = today + trip.stop_time.start_window + timedelta(days=1)
-            end_window = today + trip.stop_time.end_window + timedelta(days=1)
-            return start_window, end_window
+        for offset in (-1, 0, 1):
+            service_day = today + timedelta(days=offset)
+            if trip := self.trip(service_day.date()):
+                end_window = service_day + trip.stop_time.end_window
+                if now < end_window:
+                    return service_day + trip.stop_time.start_window, end_window
         return None, None
 
 
@@ -611,17 +628,10 @@ class Evaluation:
         if start_window is None:
             return
 
-        if to := self.car.moving:
-            # If on moving, set to the next stop and time.
-            previous = StopTime(stop=to.stop, departure=to.arrival)
-        else:
-            # If not on moving, set to the current stop and time.
-            now = self.car.env.datetime_now
-            if now >= start_window:
-                previous = StopTime(stop=car.stop, departure=now)
-            else:
-                # wait till start time
-                previous = StopTime(stop=car.stop, departure=start_window)
+        previous = StopTime(
+            stop=car.moving.stop if car.moving else car.stop,
+            departure=car.route_start_time(start_window),
+        )
 
         for previous_stop_time, stop_time in zip(
             [previous] + plan.stop_times, plan.stop_times
