@@ -93,7 +93,7 @@ class Car(Mobility):
         self._waiting_users: dict[str, User] = {}
         self._passengers: dict[str, User] = {}
         self._wait_until_scheduled: simpy.Process | None = None
-        self._depot_return_at: datetime | None = None
+        self._depot_return: simpy.Process | None = None
 
     def __str__(self):
         reserved = [e.user_id for e in self._reserved_users.values()]
@@ -177,17 +177,17 @@ class Car(Mobility):
             assert not len(self.passengers), self.passengers
             assert not len(self.waiting_users), self.waiting_users
             if self.stop != self._initial_stop:
-                start_window, end_window = self.window()
+                start_window, _ = self.window()
                 if start_window is None or self.env.datetime_now < start_window:
                     # Return immediately if service ended while the car was busy.
+                    logger.warning(
+                        "Car %s became idle outside service hours; returning to the depot.",
+                        self.mobility_id,
+                    )
                     self.env.process(self._move_to_initial_stop())
-                elif self._depot_return_at != end_window:
-                    # Schedule at most one depot return for this closing time.
-                    self._depot_return_at = end_window
-                    self.env.process(self._move_to_initial_stop(end_window))
 
     def _start_schedule(self, first_stop: Stop):
-        start_window, _ = self.window()
+        start_window, end_window = self.window()
         # An empty vehicle waits until service opens before starting a pickup.
         if (
             not self.passengers
@@ -195,7 +195,13 @@ class Car(Mobility):
             and self.env.datetime_now < start_window
         ):
             self.env.process(self._start_schedule_at_opening(start_window))
-        elif first_stop == self.stop:
+            return
+
+        if end_window is not None and self._depot_return is None:
+            self._depot_return = self.env.process(
+                self._move_to_initial_stop(end_window)
+            )
+        if first_stop == self.stop:
             self.env.process(self.departed())
         else:
             self.env.process(self.move(first_stop))
@@ -206,11 +212,7 @@ class Car(Mobility):
         # Replanning can leave the old stop in place with no pickup or drop-off.
         if self.schedule and not (current.on or current.off):
             current = self.schedule.pop()
-        next_stop = current.stop
-        if next_stop == self.stop:
-            yield from self.departed()
-        else:
-            yield from self.move(next_stop)
+        self._start_schedule(current.stop)
 
     def wait_until_scheduled(self):
         # wait until the scheduled arrival time
@@ -256,11 +258,16 @@ class Car(Mobility):
     def _move_to_initial_stop(self, end: datetime | None = None):
         if end is not None:
             yield self.env.timeout_until(end)
-            if self._depot_return_at != end:
-                return
-            self._depot_return_at = None
+            self._depot_return = None
         if self.moving or self.schedule or len(self.passengers) > 0:
-            # moving to the initial stop after another schedule or drop all passengers
+            # When service windows are consecutive, the car may already be serving
+            # the next one while this closing timer is still pending.
+            if end is not None:
+                start_window, end_window = self.window()
+                if start_window is not None and start_window <= self.env.datetime_now:
+                    self._depot_return = self.env.process(
+                        self._move_to_initial_stop(end_window)
+                    )
             return
         if self._stop == self._initial_stop:
             return
