@@ -255,18 +255,27 @@ class Car(Mobility):
         if self.moving or self.schedule or len(self.passengers) > 0:
             # moving to the initial stop after another schedule or drop all passengers
             return
-        if self._stop != self._initial_stop:
-            self.env.process(self.move(self._initial_stop))
+        if self._stop == self._initial_stop:
+            return
+
+        yield from self._travel_to(self._initial_stop)
+        # The next reservation may need to wait after the car returns to the depot.
+        if self.schedule and self._defer_schedule_until_opening():
+            return
+        self.env.process(self.arrived())
 
     def move(self, to: Stop):
+        yield from self._travel_to(to)
+        self.env.process(self.arrived())
+
+    def _travel_to(self, to: Stop):
         assert self.stop
 
         duration = self.network.duration(self.stop.stop_id, to.stop_id)
 
         self.events.departed(mobility=self)
-        # A move without a scheduled stop is a return to the initial stop.
-        returning_to_depot = self.schedule.current is None
-        if returning_to_depot:
+        # A move without a scheduled stop still needs an arrival estimate for replanning.
+        if self.schedule.current is None:
             self.schedule.current = StopTime(
                 stop=to, arrival=self.env.datetime_from(self.env.now + duration)
             )
@@ -274,15 +283,6 @@ class Car(Mobility):
         yield self.env.timeout(duration)
         self._stop = to
         self.events.arrived(mobility=self)
-
-        # A reservation made during the depot return may start in the next service window.
-        if (
-            returning_to_depot
-            and self.schedule
-            and self._defer_schedule_until_opening()
-        ):
-            return
-        self.env.process(self.arrived())
 
     def solve_new_route(self, new_user: User) -> Route | None:
         node_locations = []
