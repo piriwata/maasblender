@@ -171,22 +171,23 @@ class Car(Mobility):
                 self.events.arrived(mobility=self, user=user)
 
         if self.schedule:
-            self._start_schedule(self.stop)
+            self.env.process(self._start_schedule(self.stop))
         else:
             self.schedule.pop()
             assert not len(self.passengers), self.passengers
             assert not len(self.waiting_users), self.waiting_users
-            if self.stop != self._initial_stop:
-                start_window, _ = self.window()
-                if start_window is None or self.env.datetime_now < start_window:
-                    # Return immediately if service ended while the car was busy.
-                    logger.warning(
-                        "Car %s became idle outside service hours; returning to the depot.",
-                        self.mobility_id,
-                    )
-                    self.env.process(self._move_to_initial_stop())
+            start_window, _ = self.window()
+            if self.stop != self._initial_stop and (
+                start_window is None or self.env.datetime_now < start_window
+            ):
+                # Fail-safe: return to the depot if service ended while the car was busy.
+                logger.warning(
+                    "Car %s became idle outside service hours; returning to the depot.",
+                    self.mobility_id,
+                )
+                self.env.process(self._move_to_initial_stop())
 
-    def _start_schedule(self, first_stop: Stop):
+    def _start_schedule(self, next_stop: Stop):
         start_window, end_window = self.window()
         # An empty vehicle waits until service opens before starting a pickup.
         if (
@@ -194,25 +195,20 @@ class Car(Mobility):
             and start_window is not None
             and self.env.datetime_now < start_window
         ):
-            self.env.process(self._start_schedule_at_opening(start_window))
-            return
+            yield self.env.timeout_until(start_window)
+            current = self.schedule.current
+            # Replanning can leave the old stop in place with no pickup or drop-off.
+            if self.schedule and not (current.on or current.off):
+                current = self.schedule.pop()
+            next_stop = current.stop
 
         if end_window is not None and self._depot_return is None:
             self._depot_return = self.env.process(
                 self._move_to_initial_stop(end_window)
             )
-        if first_stop == self.stop:
-            self.env.process(self.departed())
-        else:
-            self.env.process(self.move(first_stop))
-
-    def _start_schedule_at_opening(self, start_window: datetime):
-        yield self.env.timeout_until(start_window)
-        current = self.schedule.current
-        # Replanning can leave the old stop in place with no pickup or drop-off.
-        if self.schedule and not (current.on or current.off):
-            current = self.schedule.pop()
-        self._start_schedule(current.stop)
+        self.env.process(
+            self.move(next_stop) if self.stop != next_stop else self.departed()
+        )
 
     def wait_until_scheduled(self):
         # wait until the scheduled arrival time
@@ -537,7 +533,7 @@ class Car(Mobility):
             if self.waiting_until_scheduled:
                 self._wait_until_scheduled.interrupt()
 
-            self._start_schedule(schedule[0].stop)
+            self.env.process(self._start_schedule(schedule[0].stop))
 
         self.schedule.update(schedule)
         self._reserved_users.update({user.user_id: user})
