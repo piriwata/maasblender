@@ -166,6 +166,7 @@ class Car(Mobility):
         self._waiting_users.update({user.user_id: user})
 
     def arrived(self):
+        # Let passengers whose destination is this stop get off.
         if users := [user for user in self.passengers if user.dst == self.stop]:
             yield self.env.timeout(self.board_time.total_seconds() / 60)
             for user in users:
